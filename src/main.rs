@@ -4,9 +4,11 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
+    time::{Duration, Instant},
 };
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const INIT: &str = "/etc/init.d/yamabiko";
+const ENTRY: &str = "/usr/bin/tsb";
 fn home() -> Result<String> {
     Ok(std::env::current_exe()?
         .parent()
@@ -32,22 +34,75 @@ fn ask(prompt: &str) -> Result<String> {
     io::stdout().flush()?;
     let mut s = String::new();
     if io::stdin().read_line(&mut s)? == 0 {
-        return Ok("6".into());
+        return Ok("8".into());
     }
     Ok(s.trim().into())
 }
-fn restart() -> Result {
-    let cfg = &format!("{}/yamabiko.yaml", home()?);
+fn confirm(prompt: &str) -> Result<bool> {
+    Ok(matches!(
+        ask(prompt)?.to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+fn start_service(action: &str) -> Result {
+    let cfg = &format!("{}/yamabiko.toml", home()?);
     if !Path::new(cfg).is_file() {
-        return Err(format!("请手动上传 {cfg}（TOML 内容），然后选择 2").into());
+        return Err(format!("请手动上传 {cfg}，然后选择 6 启动").into());
     }
     run(
         &format!("{}/yamabiko", home()?),
         &["-config", cfg, "-check"],
     )?;
-    run(INIT, &["restart"])?;
-    println!("已请求重启，选择 5 查看日志");
+    run(INIT, &[action])?;
+    let label = if action == "start" {
+        "启动"
+    } else {
+        "重启"
+    };
+    println!("已请求{label}，选择 5 查看日志");
     Ok(())
+}
+fn disable_and_stop() -> Result {
+    run(INIT, &["disable"])?;
+    run(INIT, &["stop"])?;
+    // procd may still be waiting for the 20-second termination timeout.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let status = Command::new(INIT).arg("status").output()?.status;
+        match status.code() {
+            Some(3 | 5) => return Ok(()), // inactive or not running
+            Some(0) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            _ => return Err("无法确认服务已停止，已保留程序和服务脚本".into()),
+        }
+    }
+}
+fn uninstall() -> Result<bool> {
+    let root = home()?;
+    let manager = Path::new(&root).join("tsb");
+    let binary = Path::new(&root).join("yamabiko");
+    let entry = Path::new(ENTRY);
+    let root_line = format!("ROOT='{}'", root.replace("'", r"'\''"));
+    if !fs::read_to_string(INIT)?
+        .lines()
+        .any(|line| line == root_line)
+    {
+        return Err("服务脚本与当前安装目录不匹配，已取消卸载".into());
+    }
+    println!("将禁用开机启动并停止服务，删除 {root} 中的 yamabiko、tsb 及系统服务脚本，保留配置和其他文件。");
+    if !confirm("确认卸载？[y/N] ")? {
+        return Ok(false);
+    }
+    disable_and_stop()?;
+    if binary.try_exists()? {
+        fs::remove_file(binary)?;
+    }
+    if entry.is_symlink() && fs::read_link(entry)? == manager {
+        fs::remove_file(entry)?;
+    }
+    fs::remove_file(INIT)?;
+    fs::remove_file(manager)?;
+    println!("已卸载，保留安装目录 {root} 和用户配置");
+    Ok(true)
 }
 fn download(url: &str, file: &str) -> Result {
     run("wget", &["-O", file, url])
@@ -88,12 +143,7 @@ fn install(update: bool) -> Result {
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("缺少 SHA256")?;
     println!("最新版本 {tag} ({arch})");
-    if update
-        && !matches!(
-            ask("确认更新？[y/N] ")?.to_ascii_lowercase().as_str(),
-            "y" | "yes"
-        )
-    {
+    if update && !confirm("确认更新？[y/N] ")? {
         return Ok(());
     }
     download(
@@ -106,7 +156,7 @@ fn install(update: bool) -> Result {
     run("tar", &["-xzf", "pkg.tgz", &exe])?;
     chmod(&exe)?;
     let root = home()?;
-    let cfg = &format!("{root}/yamabiko.yaml");
+    let cfg = &format!("{root}/yamabiko.toml");
     if Path::new(cfg).is_file() {
         run(&format!("./{exe}"), &["-config", cfg, "-check"])?;
     }
@@ -122,10 +172,10 @@ fn install(update: bool) -> Result {
     }
     println!("已安装 {tag}");
     if !Path::new(cfg).is_file() {
-        println!("请手动上传 {cfg}（TOML 内容），然后运行 tsb 选择 2");
+        println!("请手动上传 {cfg}，然后运行 tsb 选择 6 启动");
         return Ok(());
     }
-    restart()
+    start_service("restart")
 }
 fn deploy(update: bool) -> Result {
     std::env::set_current_dir(home()?)?;
@@ -148,20 +198,26 @@ fn main() {
         return;
     }
     loop {
-        let Ok(choice) =
-            ask("\nYamabiko\n1、重新安装\n2、重启\n3、停止\n4、更新\n5、日志\n6、退出\n请选择 > ")
-        else {
+        let Ok(choice) = ask(
+            "\nYamabiko\n1、重新安装\n2、重启\n3、停止\n4、更新\n5、日志\n6、启动\n7、卸载\n8、退出\n请选择 > ",
+        ) else {
             break;
         };
         let res = match choice.as_str() {
             "1" => deploy(false),
-            "2" => restart(),
+            "2" => start_service("restart"),
             "3" => run(INIT, &["stop"]),
             "4" => deploy(true),
             "5" => run("logread", &["-e", "yamabiko"]),
-            "6" => break,
+            "6" => start_service("start"),
+            "7" => match uninstall() {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(e) => Err(e),
+            },
+            "8" => break,
             _ => {
-                println!("请输入 1 至 6");
+                println!("请输入 1 至 8");
                 continue;
             }
         };

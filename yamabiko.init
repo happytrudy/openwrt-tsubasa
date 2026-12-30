@@ -4,10 +4,10 @@ USE_PROCD=1
 START=99
 STOP=10
 start_service() {
-    [ -s "$ROOT/yamabiko.yaml" ] || { echo "请上传 $ROOT/yamabiko.yaml（TOML 内容）"; return 1; }
+    [ -s "$ROOT/yamabiko.toml" ] || { echo "请上传 $ROOT/yamabiko.toml"; return 1; }
     cd "$ROOT" || return 1
     procd_open_instance
-    procd_set_param command "$ROOT/yamabiko" -config "$ROOT/yamabiko.yaml"
+    procd_set_param command "$ROOT/yamabiko" -config "$ROOT/yamabiko.toml"
     procd_set_param respawn 3600 5 5
     procd_set_param term_timeout 20
     procd_set_param limits nofile="1048576 1048576"
