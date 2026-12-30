@@ -6,7 +6,7 @@
 在目标目录执行一键安装
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/happytrudy/openwrt-tsubasa/main/install.sh | sh
+wget -qO- https://gh-proxy.org/https://raw.githubusercontent.com/happytrudy/openwrt-tsubasa/main/install.sh | sh
 ```
 
 安装器在当前目录下载并校验 tsb 和上游最新 Linux 普通版，写入 tsb、yamabiko，创建 /usr/bin/tsb 快捷入口，覆盖 /etc/init.d/yamabiko 并启用开机启动。只管理一个实例。安装后请勿移动目录。

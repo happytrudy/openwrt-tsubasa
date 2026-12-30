@@ -7,7 +7,7 @@ case $(uname -m) in
  *) echo '仅支持 x86_64 和 ARM64'; exit 1 ;;
 esac
 root=$(pwd -P)
-url=https://raw.githubusercontent.com/happytrudy/openwrt-tsubasa/main/bin
+url=https://gh-proxy.org/https://raw.githubusercontent.com/happytrudy/openwrt-tsubasa/main/bin
 work=$(mktemp -d ./.tsb.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 (

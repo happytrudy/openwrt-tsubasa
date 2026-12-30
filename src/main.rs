@@ -15,7 +15,8 @@ fn home() -> Result<String> {
         .ok_or("目录必须使用 UTF-8")?
         .to_owned())
 }
-const API: &str = "https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest";
+const API: &str =
+    "https://gh-proxy.org/https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest";
 fn run(cmd: &str, args: &[&str]) -> Result {
     let status = Command::new(cmd)
         .args(args)
@@ -96,7 +97,7 @@ fn install(update: bool) -> Result {
         return Ok(());
     }
     download(
-        &format!("https://github.com/AFK-in-RL/yamabiko/releases/download/{tag}/{name}"),
+        &format!("https://gh-proxy.org/https://github.com/AFK-in-RL/yamabiko/releases/download/{tag}/{name}"),
         "pkg.tgz",
     )?;
     fs::write("checksum", format!("{hash}  pkg.tgz\n"))?;

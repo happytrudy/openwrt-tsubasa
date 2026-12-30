@@ -11,8 +11,9 @@ ln -s "$d/tsb" "$t/tsb"
 cat > "$t/wget" <<'END'
 #!/bin/sh
 case "$3" in
- */latest) cp "$T/json" "$2" ;;
- *) cp "$T/pkg" "$2" ;;
+ https://gh-proxy.org/https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest) cp "$T/json" "$2" ;;
+ https://gh-proxy.org/https://github.com/AFK-in-RL/yamabiko/releases/download/*/yamabiko-*-linux-amd64.tar.gz) cp "$T/pkg" "$2" ;;
+ *) echo "下载地址不符合预期 $3" >&2; exit 1 ;;
 esac
 END
 printf '%s
