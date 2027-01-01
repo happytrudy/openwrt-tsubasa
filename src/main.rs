@@ -1,3 +1,4 @@
+mod download;
 use std::{
     fs,
     io::{self, Write},
@@ -17,8 +18,7 @@ fn home() -> Result<String> {
         .ok_or("目录必须使用 UTF-8")?
         .to_owned())
 }
-const API: &str =
-    "https://gh-proxy.org/https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest";
+const API: &str = "https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest";
 fn run(cmd: &str, args: &[&str]) -> Result {
     let status = Command::new(cmd)
         .args(args)
@@ -59,20 +59,29 @@ fn start_service(action: &str) -> Result {
     } else {
         "重启"
     };
-    println!("已请求{label}，选择 5 查看日志");
+    wait_for_service(true)?;
+    println!("{label}成功");
     Ok(())
 }
-fn disable_and_stop() -> Result {
-    run(INIT, &["disable"])?;
+fn stop_service() -> Result {
     run(INIT, &["stop"])?;
-    // procd may still be waiting for the 20-second termination timeout.
-    let deadline = Instant::now() + Duration::from_secs(25);
+    wait_for_service(false)?;
+    println!("停止成功");
+    Ok(())
+}
+fn wait_for_service(running: bool) -> Result {
+    // Allow for procd's asynchronous startup and the 20-second termination timeout.
+    let deadline = Instant::now() + Duration::from_secs(if running { 8 } else { 25 });
     loop {
-        let status = Command::new(INIT).arg("status").output()?.status;
-        match status.code() {
-            Some(3 | 5) => return Ok(()), // inactive or not running
-            Some(0) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
-            _ => return Err("无法确认服务已停止，已保留程序和服务脚本".into()),
+        let status = Command::new(INIT).arg("status").output()?;
+        match status.status.code() {
+            Some(0) if running && status.stdout.starts_with(b"running") => return Ok(()),
+            Some(3 | 5) if !running => return Ok(()),
+            Some(0 | 3 | 5) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(500))
+            }
+            _ if running => return Err("无法确认服务已运行，请选择 5 查看日志".into()),
+            _ => return Err("无法确认服务已停止".into()),
         }
     }
 }
@@ -92,7 +101,12 @@ fn uninstall() -> Result<bool> {
     if !confirm("确认卸载？[y/N] ")? {
         return Ok(false);
     }
-    disable_and_stop()?;
+    run(INIT, &["disable"])?;
+    stop_service()?;
+    let settings = Path::new(&root).join(download::SETTINGS);
+    if settings.is_file() {
+        fs::remove_file(settings)?;
+    }
     if binary.try_exists()? {
         fs::remove_file(binary)?;
     }
@@ -104,20 +118,19 @@ fn uninstall() -> Result<bool> {
     println!("已卸载，保留安装目录 {root} 和用户配置");
     Ok(true)
 }
-fn download(url: &str, file: &str) -> Result {
-    run("wget", &["-O", file, url])
-}
 fn chmod(path: &str) -> Result {
     Ok(fs::set_permissions(
         path,
         fs::Permissions::from_mode(0o755),
     )?)
 }
-fn install(update: bool) -> Result {
-    if update && !Path::new(INIT).exists() {
-        return Err("请先选择 1 安装".into());
-    }
-    download(API, "release.json")?;
+struct Release {
+    tag: String,
+    base: String,
+    hash: String,
+    size: u64,
+}
+fn read_release() -> Result<Release> {
     let r: serde_json::Value = serde_json::from_slice(&fs::read("release.json")?)?;
     let tag = r["tag_name"].as_str().ok_or("无法读取最新版本")?;
     let ver = tag.trim_start_matches('v');
@@ -142,16 +155,47 @@ fn install(update: bool) -> Result {
         .and_then(|d| d.strip_prefix("sha256:"))
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("缺少 SHA256")?;
-    println!("最新版本 {tag} ({arch})");
+    let size = asset["size"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("缺少安装包大小")?;
+    Ok(Release {
+        tag: tag.to_owned(),
+        base,
+        hash: hash.to_owned(),
+        size,
+    })
+}
+fn install(update: bool, proxy: &str) -> Result {
+    if update && !Path::new(INIT).exists() {
+        return Err("请先选择 1 安装".into());
+    }
+    println!("正在查询最新版本…");
+    let Release {
+        tag,
+        base,
+        hash,
+        size,
+    } = download::fetch(proxy, API, "release.json", None, read_release)?;
+    println!("最新版本 {tag} ({})", std::env::consts::ARCH);
     if update && !confirm("确认更新？[y/N] ")? {
         return Ok(());
     }
-    download(
-        &format!("https://gh-proxy.org/https://github.com/AFK-in-RL/yamabiko/releases/download/{tag}/{name}"),
-        "pkg.tgz",
-    )?;
+    let url =
+        format!("https://github.com/AFK-in-RL/yamabiko/releases/download/{tag}/{base}.tar.gz");
     fs::write("checksum", format!("{hash}  pkg.tgz\n"))?;
-    run("sha256sum", &["-c", "checksum"])?;
+    download::fetch(proxy, &url, "pkg.tgz", Some(size), || {
+        if !Command::new("sha256sum")
+            .args(["-c", "checksum"])
+            .output()?
+            .status
+            .success()
+        {
+            return Err("安装包 SHA256 校验失败".into());
+        }
+        Ok(())
+    })?;
+    println!("下载成功，SHA256 校验通过");
     let exe = format!("{base}/yamabiko");
     run("tar", &["-xzf", "pkg.tgz", &exe])?;
     chmod(&exe)?;
@@ -170,32 +214,53 @@ fn install(update: bool) -> Result {
         fs::copy("init", INIT)?;
         run(INIT, &["enable"])?;
     }
-    println!("已安装 {tag}");
+    let label = if update { "更新" } else { "安装" };
     if !Path::new(cfg).is_file() {
-        println!("请手动上传 {cfg}，然后运行 tsb 选择 6 启动");
+        println!("程序{label}成功，当前版本 {tag}。缺少配置，未启动服务。请手动上传 {cfg}，然后运行 tsb 选择 6 启动");
         return Ok(());
     }
-    start_service("restart")
+    start_service("restart")?;
+    println!("{label}成功，当前版本 {tag}");
+    Ok(())
 }
-fn deploy(update: bool) -> Result {
+fn deploy(update: bool, proxy: &str) -> Result {
     std::env::set_current_dir(home()?)?;
     let dir = ".tsb-work";
     fs::create_dir(dir)
         .map_err(|e| format!("无法创建 {dir}，请检查是否已有安装任务或残留目录 {e}"))?;
     let result = std::env::set_current_dir(dir)
         .map_err(Into::into)
-        .and_then(|_| install(update));
+        .and_then(|_| install(update, proxy));
     std::env::set_current_dir(home()?)?;
     fs::remove_dir_all(dir)?;
     result
 }
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--install") {
-        if let Err(e) = deploy(false) {
-            eprintln!("{e}");
-            std::process::exit(1)
+    if let Err(e) = execute() {
+        eprintln!("{e}");
+        std::process::exit(1)
+    }
+}
+fn execute() -> Result {
+    let mut install = false;
+    let mut cli = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--install" => install = true,
+            "--proxy" => {
+                cli = Some(match args.next() {
+                    Some(address) => address,
+                    None => ask("请输入本次加速站地址（留空直连） > ")?,
+                })
+            }
+            _ if arg.starts_with("--proxy=") => cli = Some(arg[8..].to_owned()),
+            _ => return Err("用法 tsb [--proxy https://gh-proxy.com]".into()),
         }
-        return;
+    }
+    let proxy = download::proxy(cli, install)?;
+    if install {
+        return deploy(false, &proxy);
     }
     loop {
         let Ok(choice) = ask(
@@ -204,10 +269,10 @@ fn main() {
             break;
         };
         let res = match choice.as_str() {
-            "1" => deploy(false),
+            "1" => deploy(false, &proxy),
             "2" => start_service("restart"),
-            "3" => run(INIT, &["stop"]),
-            "4" => deploy(true),
+            "3" => stop_service(),
+            "4" => deploy(true, &proxy),
             "5" => run("logread", &["-e", "yamabiko"]),
             "6" => start_service("start"),
             "7" => match uninstall() {
@@ -225,4 +290,5 @@ fn main() {
             eprintln!("{e}")
         }
     }
+    Ok(())
 }
